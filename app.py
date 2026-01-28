@@ -6,6 +6,32 @@ from sentence_transformers import SentenceTransformer, util
 import speech_recognition as sr
 import json
 import os
+from streamlit_webrtc import webrtc_streamer, WebRtcMode
+import av
+import numpy as np
+import io
+import wave
+def frames_to_wav_bytes(frames, sample_rate=48000):
+    pcm = []
+    for f in frames:
+        arr = f.to_ndarray()
+        if arr.ndim == 2:
+            arr = arr.mean(axis=0)
+        pcm.append(arr.astype(np.int16))
+
+    if not pcm:
+        return None
+
+    audio = np.concatenate(pcm)
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(audio.tobytes())
+
+    return buf.getvalue()
 # Detect if app is running on Streamlit Cloud
 IS_CLOUD = bool(os.getenv("STREAMLIT_CLOUD"))
 from datetime import datetime
@@ -254,10 +280,43 @@ def interview():
     if IS_CLOUD:
         st.info("Voice recording is disabled on Streamlit Cloud. Please type your answer below.")
     else:
-        if st.button("Record Answer", key="rec"):
-            text = transcribe_audio()
-            st.session_state.last_answer = text
-            st.rerun()
+        st.markdown("### 🎙️ Record your answer")
+ctx = webrtc_streamer(
+    key=f"webrtc_{st.session_state.current_q}",
+    mode=WebRtcMode.SENDONLY,
+    audio_receiver_size=256,
+    media_stream_constraints={"audio": True, "video": False},
+)
+
+if "audio_frames" not in st.session_state:
+    st.session_state.audio_frames = []
+
+if ctx.audio_receiver:
+    try:
+        frames = ctx.audio_receiver.get_frames(timeout=1)
+        st.session_state.audio_frames.extend(frames)
+    except Exception:
+        pass
+
+if st.button("Stop & Transcribe", key="stop_transcribe"):
+    wav_bytes = frames_to_wav_bytes(st.session_state.audio_frames, sample_rate=48000)
+    st.session_state.audio_frames = []
+
+    if wav_bytes is None:
+        st.session_state.last_answer = "[No speech detected]"
+    else:
+        r = sr.Recognizer()
+        with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
+            audio_data = r.record(source)
+        try:
+            st.session_state.last_answer = r.recognize_google(audio_data)
+        except sr.UnknownValueError:
+            st.session_state.last_answer = "[Could not understand audio]"
+        except Exception:
+            st.session_state.last_answer = "[Speech error]"
+
+    st.rerun()
+
     if st.session_state.last_answer and st.session_state.last_answer not in ["[No speech detected]", "[Could not understand audio]", "[Speech error]"]:
         st.markdown(f"<div class='answer-box'><strong>Your Answer:</strong><br><br>{st.session_state.last_answer}</div>", unsafe_allow_html=True)
 
